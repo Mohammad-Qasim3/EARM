@@ -1,3 +1,6 @@
+"""Coordinator for EARM failure-aware selective schedule repair."""
+
+import math
 
 from .schedule import heft_schedule
 from .events import sample_failure
@@ -7,166 +10,124 @@ from .optimization.gwo import run_gwo
 
 
 class EARMPrototype:
-    def __init__(self, workflow, vms, deadline, seed=7):
+    def __init__(
+        self,
+        workflow,
+        vms,
+        deadline,
+        seed=7,
+        ga_population=20,
+        ga_generations=20,
+        gwo_population=20,
+        gwo_iterations=20,
+    ):
         self.workflow = workflow
         self.vms = vms
         self.deadline = deadline
         self.seed = seed
 
-    def _validate_schedule(
-        self,
+        self.ga_population = int(ga_population)
+        self.ga_generations = int(ga_generations)
+        self.gwo_population = int(gwo_population)
+        self.gwo_iterations = int(gwo_iterations)
+
+    @staticmethod
+    def _validate_repaired_schedule(
+        workflow,
         repaired,
         fixed,
-        repair_ids,
         failure_time,
         failed_vm_id,
+        objectives,
+        tolerance=1e-9,
     ):
-        """Validate the repaired schedule before accepting its results."""
+        """Raise ValueError if the returned schedule is incomplete or infeasible."""
+        expected_ids = set(workflow.tasks)
+        actual_ids = set(repaired.timings)
 
-        tolerance = 1e-9
-
-        # 1. Check that every workflow task has a scheduled timing.
-        print("\nValidating task coverage...")
-
-        expected_tasks = set(self.workflow.tasks)
-        scheduled_tasks = set(repaired.timings)
-
-        missing_tasks = expected_tasks - scheduled_tasks
-
-        assert not missing_tasks, (
-            f"Schedule is missing tasks: {sorted(missing_tasks)}"
-        )
-
-        print("Task coverage validation passed.")
-
-        # 2. Check that fixed task timings remain unchanged.
-        print("\nValidating fixed task timings...")
-
-        for tid, old_timing in fixed.items():
-            assert tid in repaired.timings, (
-                f"Fixed task {tid} is missing from repaired schedule."
+        if actual_ids != expected_ids:
+            missing = sorted(expected_ids - actual_ids)
+            extra = sorted(actual_ids - expected_ids)
+            raise ValueError(
+                f"Schedule task coverage failed. Missing={missing}, extra={extra}"
             )
 
-            new_timing = repaired.timings[tid]
+        # Completed tasks must retain their exact original timing records.
+        for task_id, original_timing in fixed.items():
+            if repaired.timings.get(task_id) != original_timing:
+                raise ValueError(
+                    f"Fixed completed task {task_id} changed during repair."
+                )
 
-            assert new_timing.vm_id == old_timing.vm_id, (
-                f"VM assignment changed for fixed task {tid}."
-            )
+        # Every task that is not fixed must be scheduled after the event
+        # and must not use the failed VM.
+        fixed_ids = set(fixed)
+        for task_id, timing in repaired.timings.items():
+            if task_id in fixed_ids:
+                continue
+            if timing.start < failure_time - tolerance:
+                raise ValueError(
+                    f"Repair task {task_id} starts before the failure time."
+                )
+            if timing.vm_id == failed_vm_id:
+                raise ValueError(
+                    f"Repair task {task_id} was assigned to failed VM "
+                    f"{failed_vm_id}."
+                )
 
-            assert abs(new_timing.start - old_timing.start) <= tolerance, (
-                f"Start time changed for fixed task {tid}."
-            )
-
-            assert abs(new_timing.finish - old_timing.finish) <= tolerance, (
-                f"Finish time changed for fixed task {tid}."
-            )
-
-        print("Fixed task validation passed.")
-
-        # 3. Check that repaired tasks do not start before the failure event.
-        print("\nValidating failure-time constraints...")
-
-        for tid in repair_ids:
-            timing = repaired.timings[tid]
-
-            assert timing.start >= failure_time - tolerance, (
-                f"Task {tid} starts before the failure time. "
-                f"Start={timing.start}, failure={failure_time}"
-            )
-
-        print("Failure-time validation passed.")
-
-        # 4. Check that repaired tasks are not assigned to the failed VM.
-        print("\nValidating failed-VM exclusion...")
-
-        for tid in repair_ids:
-            timing = repaired.timings[tid]
-
-            assert timing.vm_id != failed_vm_id, (
-                f"Task {tid} is assigned to failed VM {failed_vm_id}."
-            )
-
-        print("Failed-VM exclusion validation passed.")
-
-        # 5. Check workflow precedence constraints.
-        print("\nValidating task precedence constraints...")
-
-        for tid, task in self.workflow.tasks.items():
-            task_timing = repaired.timings[tid]
-
+        # Workflow precedence constraints.
+        for task_id, task in workflow.tasks.items():
+            task_timing = repaired.timings[task_id]
             for parent_id in task.parents:
                 parent_timing = repaired.timings[parent_id]
+                if parent_timing.finish > task_timing.start + tolerance:
+                    raise ValueError(
+                        f"Precedence violation: parent {parent_id} finishes "
+                        f"after task {task_id} starts."
+                    )
 
-                assert (
-                    task_timing.start >= parent_timing.finish - tolerance
-                ), (
-                    f"Precedence violation: Task {tid} starts before "
-                    f"parent Task {parent_id} finishes."
-                )
+        # A VM cannot execute two tasks at overlapping times.
+        by_vm = {}
+        for timing in repaired.timings.values():
+            by_vm.setdefault(timing.vm_id, []).append(
+                (timing.start, timing.finish, timing.task_id)
+            )
 
-        print("Precedence validation passed.")
+        for vm_id, intervals in by_vm.items():
+            intervals.sort()
+            for previous, current in zip(intervals, intervals[1:]):
+                if previous[1] > current[0] + tolerance:
+                    raise ValueError(
+                        f"VM {vm_id} has overlapping tasks "
+                        f"{previous[2]} and {current[2]}."
+                    )
 
-        # 6. Check that two tasks do not overlap on the same VM.
-        print("\nValidating VM execution intervals...")
+        if len(objectives) != 4:
+            raise ValueError(
+                "The optimizer must return exactly four objectives "
+                "(makespan, recovery overhead, schedule instability, "
+                "deadline violation)."
+            )
 
-        for vm in self.vms:
-            vm_tasks = [
-                (tid, timing)
-                for tid, timing in repaired.timings.items()
-                if timing.vm_id == vm.vm_id
-            ]
+        if not all(
+            isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+            for value in objectives
+        ):
+            raise ValueError("All four objective values must be finite and nonnegative.")
 
-            vm_tasks.sort(key=lambda item: item[1].start)
+        # The returned objective values must agree with the returned schedule.
+        if abs(float(objectives[0]) - repaired.makespan()) > tolerance:
+            raise ValueError(
+                "Makespan objective does not match the returned schedule."
+            )
 
-            for (tid_a, timing_a), (tid_b, timing_b) in zip(
-                vm_tasks, vm_tasks[1:]
-            ):
-                assert (
-                    timing_b.start >= timing_a.finish - tolerance
-                ), (
-                    f"VM overlap detected on VM {vm.vm_id}: "
-                    f"Task {tid_a} and Task {tid_b}."
-                )
-
-        print("VM non-overlap validation passed.")
-
-    def run_once(
-        self,
-        method="ga",
-        extended=False,
-        disruption_fraction=0.35,
-    ):
-        """
-        Execute one EARM experiment.
-
-        Parameters
-        ----------
-        method : str
-            Optimization method: 'ga' or 'gwo'.
-
-        extended : bool
-            Whether to use the extended repair neighbourhood.
-
-        disruption_fraction : float
-            Controls the sampled failure-event position.
-        """
-
-        # STEP 1: Generate the initial schedule.
-        print("\n" + "=" * 60)
-        print("EARM: EVENT-TRIGGERED WORKFLOW RESCHEDULING")
-        print("=" * 60)
-
-        print("\nSTEP 1: Generating initial HEFT-inspired schedule...")
+    def run_once(self, method="ga", extended=False, disruption_fraction=0.35):
+        """Generate an initial schedule, inject one failure, and repair it."""
+        method = method.lower()
+        if method not in ("ga", "gwo"):
+            raise ValueError("method must be 'ga' or 'gwo'")
 
         initial = heft_schedule(self.workflow, self.vms)
-
-        initial_makespan = initial.makespan()
-
-        print(f"Initial makespan: {initial_makespan:.6f}")
-
-        # STEP 2: Generate the failure event.
-        print("\nSTEP 2: Injecting VM failure...")
-
         event = sample_failure(
             initial,
             self.vms,
@@ -174,24 +135,11 @@ class EARMPrototype:
             self.seed,
         )
 
-        print(f"Failure time: {event.time:.6f}")
-        print(f"Failed VM: {event.vm_id}")
-
-        # STEP 3: Analyze the workflow disruption.
-        print("\nSTEP 3: Analyzing workflow disruption...")
-
         snapshot, affected = analyse_disruption(
             self.workflow,
             initial,
             event,
         )
-
-        print(f"Completed tasks: {len(snapshot.completed)}")
-        print(f"Interrupted tasks: {len(snapshot.interrupted)}")
-        print(f"Affected tasks: {len(affected)}")
-
-        # STEP 4: Identify repair tasks and fixed task timings.
-        print("\nSTEP 4: Building repair problem...")
 
         repair_ids, fixed = build_repair_problem(
             self.workflow,
@@ -202,157 +150,83 @@ class EARMPrototype:
             extended,
         )
 
-        print(f"Repair tasks: {len(repair_ids)}")
-        print(f"Fixed tasks: {len(fixed)}")
+        vm_by_id = {vm.vm_id: vm for vm in self.vms}
+        if event.vm_id not in vm_by_id:
+            raise ValueError(f"Failure event references unknown VM {event.vm_id}.")
 
-        # Preserve the original VM availability states.
         old_availability = {
             vm.vm_id: vm.available
             for vm in self.vms
         }
 
+        # Mark the failed VM unavailable only during candidate decoding.
+        vm_by_id[event.vm_id].available = False
+
+        base_assignment = {
+            task_id: timing.vm_id
+            for task_id, timing in initial.timings.items()
+        }
+
         try:
-            # STEP 5: Mark the failed VM as unavailable.
-            failed_vm = next(
-                vm for vm in self.vms
-                if vm.vm_id == event.vm_id
-            )
-
-            failed_vm.available = False
-
-            print("\nSTEP 5: Running repair optimization...")
-            print(f"Selected optimizer: {method.upper()}")
-
-            # Original VM assignments are used to calculate
-            # schedule instability.
-            base_assignment = {
-                tid: timing.vm_id
-                for tid, timing in initial.timings.items()
-            }
-
-            interrupted_ids = set(snapshot.interrupted)
-
-            # STEP 6: Execute the selected optimizer.
-            if method.lower() == "ga":
-
+            if method == "ga":
                 repaired, objectives = run_ga(
                     self.workflow,
                     self.vms,
                     repair_ids,
                     fixed,
                     self.deadline,
+                    population=self.ga_population,
+                    generations=self.ga_generations,
                     seed=self.seed,
                     base_assignment=base_assignment,
                     failure_time=event.time,
-                    interrupted_ids=interrupted_ids,
+                    interrupted_ids=snapshot.interrupted,
                     original_schedule=initial,
                 )
-
-            elif method.lower() == "gwo":
-
+            else:
                 repaired, objectives = run_gwo(
                     self.workflow,
                     self.vms,
                     repair_ids,
                     fixed,
                     self.deadline,
+                    population=self.gwo_population,
+                    iterations=self.gwo_iterations,
                     seed=self.seed,
                     base_assignment=base_assignment,
                     failure_time=event.time,
-                    interrupted_ids=interrupted_ids,
+                    interrupted_ids=snapshot.interrupted,
                     original_schedule=initial,
                 )
 
-            else:
-                raise ValueError(
-                    "method must be either 'ga' or 'gwo'."
-                )
-
-            # STEP 7: Validate the repaired schedule.
-            print("\nSTEP 7: Validating repaired schedule...")
-
-            self._validate_schedule(
-                repaired=repaired,
-                fixed=fixed,
-                repair_ids=repair_ids,
-                failure_time=event.time,
-                failed_vm_id=event.vm_id,
+            self._validate_repaired_schedule(
+                self.workflow,
+                repaired,
+                fixed,
+                event.time,
+                event.vm_id,
+                objectives,
             )
-
-            # STEP 8: Validate the four objective values.
-            print("\nSTEP 8: Validating objective values...")
-
-            assert len(objectives) == 4, (
-                "Expected four objective values: "
-                "makespan, recovery overhead, "
-                "schedule instability, and deadline violation."
-            )
-
-            makespan, recovery_overhead, schedule_instability, deadline_violation = (
-                objectives
-            )
-
-            objective_values = {
-                "makespan": float(makespan),
-                "recovery_overhead": float(recovery_overhead),
-                "schedule_instability": float(schedule_instability),
-                "deadline_violation": float(deadline_violation),
-            }
-
-            for name, value in objective_values.items():
-                assert value >= 0, (
-                    f"Objective {name} cannot be negative: {value}"
-                )
-
-            print("Objective validation passed.")
-
-            # STEP 9: Display repaired schedule.
-            print("\nSTEP 9: Repaired task assignments")
-            print("-" * 60)
-
-            for tid in sorted(repaired.timings):
-                timing = repaired.timings[tid]
-
-                print(
-                    f"Task {tid:>3} | "
-                    f"VM {timing.vm_id:>2} | "
-                    f"Start: {timing.start:>10.4f} | "
-                    f"Finish: {timing.finish:>10.4f}"
-                )
-
-            # STEP 10: Display final objective values.
-            print("\nFinal objective values")
-            print("-" * 60)
-
-            for name, value in objective_values.items():
-                print(f"{name.replace('_', ' ').title():<25}: {value:.6f}")
-
-            print("\nEARM experiment completed successfully.")
-
-            return {
-                "method": method.lower(),
-                "initial_makespan": initial_makespan,
-                "event_time": event.time,
-                "failed_vm": event.vm_id,
-                "completed_tasks": len(snapshot.completed),
-                "interrupted_tasks": len(snapshot.interrupted),
-                "affected_tasks": len(affected),
-                "repair_tasks": len(repair_ids),
-                "repaired_makespan": repaired.makespan(),
-                "recovery_overhead": objective_values[
-                    "recovery_overhead"
-                ],
-                "schedule_instability": objective_values[
-                    "schedule_instability"
-                ],
-                "deadline_violation": objective_values[
-                    "deadline_violation"
-                ],
-                "objectives": objective_values,
-                "schedule": repaired,
-            }
-
         finally:
-            # Always restore the original VM availability states.
+            # Restore every VM even if optimization or validation fails.
             for vm in self.vms:
                 vm.available = old_availability[vm.vm_id]
+
+        return {
+            "method": method,
+            "initial_makespan": initial.makespan(),
+            "event_time": event.time,
+            "failed_vm": event.vm_id,
+            "completed_tasks": len(snapshot.completed),
+            "interrupted_tasks": len(snapshot.interrupted),
+            "interrupted_task_ids": sorted(snapshot.interrupted),
+            "affected_tasks": len(affected),
+            "repair_tasks": len(repair_ids),
+            "repaired_makespan": repaired.makespan(),
+            "recovery_overhead": objectives[1],
+            "schedule_instability": objectives[2],
+            "deadline_violation": objectives[3],
+            "objectives": tuple(objectives),
+            "schedule": repaired,
+        }
+
