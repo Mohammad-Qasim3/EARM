@@ -36,3 +36,9 @@ RESULTS_CSV = "results/earm_30_seed_results.csv"
 EXPERIMENT = "E2"  # E1: no failure; E2/E3: configured VM failure
 FAILURE_VM_ID = 0
 FAILURE_TIME = 4.9374449177544015
+
+# Multiple-seed experiment configuration
+NUM_SEEDS = 30
+SEED_START = 1
+EXPERIMENT_METHODS = ("ga", "gwo")
+RESULTS_CSV = "results/earm_30_seed_results.csv"
